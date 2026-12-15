@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import pytest
 
 from cooklang_to_json import convert, timer_minutes
@@ -74,3 +77,15 @@ def test_mixed_timers_warn(capsys):
     step = convert("Stir [- ~{2%min} -], then simmer ~{20%min}.")["steps"][0]
     assert (step["duration"], step["hands_off"]) == (22, False)
     assert "split it" in capsys.readouterr().err
+
+
+def test_bangers_and_mash_matches_hand_made_json():
+    here = Path(__file__).parent / "recipes"
+    got = convert((here / "bangers-and-mash.cook").read_text())["steps"]
+    want = {s["id"]: s for s in json.loads((here / "bangers-and-mash.json").read_text())["steps"]}
+    ids = dict(zip(["0a", "1", "2", "3", "4", "5", "6", "7", "8"], ["m1a", "b1", "b2", "b3", "m1b", "m1c", "m2", "m3", "s"]))
+    for s in got:
+        w = want[ids[s["id"]]]
+        assert (s["duration"], s["hands_off"], s["prepable"]) == (w["duration"], w["hands_off"], w["prepable"]), s["id"]
+        assert {ids[p] for p in s["parents"]} == set(w["parents"]), s["id"]
+    assert len(got) == len(want)
