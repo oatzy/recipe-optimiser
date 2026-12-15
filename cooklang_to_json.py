@@ -10,8 +10,13 @@ Dependencies between steps follow Cooklang proposal 0027 (intermediate products)
   - a step continues the previous step in its section, unless that step named a product
   - `-> name` at the end of a step (or `= Section -> name`) names what it makes
   - `@&name{}` uses a named product, or refers back to an earlier ingredient
-Fields that can't be read from the recipe (hands_off, prepable, and duration when
-there is no timer) are written as null.
+Timing notation (an extension to Cooklang):
+  - an explicit timer, `simmer ~{30%min}`, is hands-off
+  - a timer in a block comment, `chop [- ~{5%min} -]`, is a hands-on estimate: it counts
+    towards the duration but is hidden from the instruction (and from other Cooklang apps)
+  - a step is hands_off when all its timers are
+  - prep notes, `@onion{1}(chopped [- ~{4%min} -])`, become the only prepable steps
+A step with no timer gets a null duration.
 """
 
 import json
@@ -63,8 +68,33 @@ def render(m: re.Match) -> str:
 
 
 def strip_comments(text: str) -> str:
-    text = re.sub(r"\[-.*?-\]", "", text, flags=re.S)
+    """Drop comments, but keep the timers in block comments, as `[-~{5%min}-]`."""
+    def keep(m):
+        timers = " ".join(t[0] for t in TOKEN.finditer(m[1]) if t["sigil"] == "~")
+        return f"[-{timers}-]" if timers else ""
+
+    text = re.sub(r"\[-(.*?)-\]", keep, text, flags=re.S)
     return re.sub(r"--.*", "", text)
+
+
+def timer(m: re.Match) -> tuple[float | None, bool]:
+    """(minutes, hands-off) for a timer token: explicit timers are hands-off, comment estimates hands-on."""
+    in_comment = m.string.rfind("[-", 0, m.start()) > m.string.rfind("-]", 0, m.start())
+    return (timer_minutes(m["amount"]) if m["amount"] is not None else None), not in_comment
+
+
+def timing(timers: list[tuple[float | None, bool]], what: str) -> tuple[int | None, bool]:
+    """(duration, hands_off) from a step's (minutes, piped) timers."""
+    minutes = [m for m, _ in timers]
+    duration = max(1, math.ceil(sum(minutes))) if timers and None not in minutes else None
+    off = [o for _, o in timers]
+    if any(off) and not all(off):
+        print(f"warning: {what!r} mixes a timer and an estimate, so is hands-on; split it", file=sys.stderr)
+    return duration, bool(timers) and all(off)
+
+
+def plain(text: str) -> str:
+    return " ".join(re.sub(r"\s*\[-.*?-\]", "", text).split())
 
 
 def read_blocks(text: str):
@@ -126,14 +156,14 @@ def convert(text: str, default_name: str = "") -> dict:
         if not prev:
             line = []
         line.append(sid)
-        minutes: list[float | None] = []
+        timers: list[tuple[float | None, bool]] = []
         uses: list[tuple[str, str]] = []
 
         for m in TOKEN.finditer(body):
             name = (m["word"] if m["word"] is not None else m["long"]).strip()
             key = name.lower()
             if m["sigil"] == "~":
-                minutes.append(timer_minutes(m["amount"]) if m["amount"] is not None else None)
+                timers.append(timer(m))
             elif m["sigil"] == "@" and m["mod"] == "&":
                 if section_product and key == section_product.lower():  # rule 7
                     if not section_last:
@@ -153,7 +183,9 @@ def convert(text: str, default_name: str = "") -> dict:
                 ingredient_line[key] = line
                 if m["prep"]:
                     pid = f"0{chr(ord('a') + len(prep))}"
-                    prep.append(step_dict(pid, f"{name}: {m['prep'].strip()}", None, []))
+                    what = f"{name}: {plain(m['prep'])}"
+                    prep_timers = [timer(t) for t in TOKEN.finditer(m["prep"]) if t["sigil"] == "~"]
+                    prep.append(step_dict(pid, what, *timing(prep_timers, what), True, []))
                     parents.append(pid)
 
         for key, amount in uses:  # rule 8: a product used whole passes its name on
@@ -168,9 +200,8 @@ def convert(text: str, default_name: str = "") -> dict:
         if named:
             line.append(None)  # the line ends in a named product (rule 23)
 
-        duration = math.ceil(sum(minutes)) if minutes and None not in minutes else None
-        instruction = " ".join(TOKEN.sub(render, body).split())
-        steps.append(step_dict(sid, instruction, duration and max(duration, 1), list(dict.fromkeys(parents))))
+        instruction = plain(TOKEN.sub(render, body))
+        steps.append(step_dict(sid, instruction, *timing(timers, instruction), False, list(dict.fromkeys(parents))))
         prev = None if named else sid
         section_last = sid
 
@@ -182,14 +213,14 @@ def convert(text: str, default_name: str = "") -> dict:
     return out
 
 
-def step_dict(sid, instruction, duration, parents):
+def step_dict(sid, instruction, duration, hands_off, prepable, parents):
     return {
         "id": sid,
         "instruction": instruction,
         "duration": duration,
         "parents": parents,
-        "hands_off": None,
-        "prepable": None,
+        "hands_off": hands_off,
+        "prepable": prepable,
     }
 
 

@@ -8,7 +8,7 @@ source: https://example.com/pie
 ---
 -- a comment
 = Filling -> filling
-Fry @onion{1}(finely chopped) in @butter{30%g} [- block -] for ~{5-7%minutes}.
+Fry @onion{1}(finely chopped [- ~{5%min} -]) in @butter{30%g} [- block -] for ~{5-7%minutes}.
 
 Add @mince{500%g} and simmer ~{1/2%hour}.
 
@@ -23,7 +23,8 @@ Mash @&potatoes{} with @&butter{10%g}.
 Top @&filling with @&mash{}, \\
 then bake ~{25%minutes}.
 
-Heat 60 -> 80 °C, then strain. -> custard
+Heat 60 -> 80 °C [- ~{5%min}
+ -], then strain. -> custard
 """
 
 
@@ -31,17 +32,16 @@ def test_convert():
     r = convert(RECIPE, "fallback")
     assert r["name"] == "Test pie"
     assert r["source"] == "https://example.com/pie"
-    got = {s["id"]: (s["instruction"], s["duration"], s["parents"]) for s in r["steps"]}
+    got = {s["id"]: (s["instruction"], s["duration"], s["parents"], s["hands_off"], s["prepable"]) for s in r["steps"]}
     assert got == {
-        "0a": ("onion: finely chopped", None, []),
-        "1": ("Fry onion in butter for 5-7 minutes.", 7, ["0a"]),
-        "2": ("Add mince and simmer 1/2 hour.", 30, ["1"]),
-        "3": ("Boil potatoes in a large pot 20 min.", 20, []),  # tail stripped
-        "4": ("Mash potatoes with butter.", None, ["3", "2"]),  # butter's line ends at 2
-        "5": ("Top filling with mash, then bake 25 minutes.", 25, ["2", "4"]),
-        "6": ("Heat 60 -> 80 °C, then strain.", None, ["5"]),  # only the last arrow starts the tail
+        "0a": ("onion: finely chopped", 5, [], False, True),
+        "1": ("Fry onion in butter for 5-7 minutes.", 7, ["0a"], True, False),
+        "2": ("Add mince and simmer 1/2 hour.", 30, ["1"], True, False),
+        "3": ("Boil potatoes in a large pot 20 min.", 20, [], True, False),  # tail stripped
+        "4": ("Mash potatoes with butter.", None, ["3", "2"], False, False),  # butter's line ends at 2
+        "5": ("Top filling with mash, then bake 25 minutes.", 25, ["2", "4"], True, False),
+        "6": ("Heat 60 -> 80 °C, then strain.", 5, ["5"], False, False),  # only the last arrow starts the tail
     }
-    assert all(s["hands_off"] is None and s["prepable"] is None for s in r["steps"])
 
 
 def test_product_passes_on_when_used_whole():
@@ -68,3 +68,9 @@ def test_errors(text, error):
 )
 def test_timer_minutes(amount, minutes):
     assert timer_minutes(amount) == minutes
+
+
+def test_mixed_timers_warn(capsys):
+    step = convert("Stir [- ~{2%min} -], then simmer ~{20%min}.")["steps"][0]
+    assert (step["duration"], step["hands_off"]) == (22, False)
+    assert "split it" in capsys.readouterr().err
