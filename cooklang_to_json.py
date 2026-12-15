@@ -34,28 +34,32 @@ TOKEN = re.compile(
 )
 TAIL = re.compile(r"\s->\s*(?!.*\s->)(?P<tail>.*)$", re.S)
 SECTION = re.compile(r"^=+\s*(?P<name>.*?)(?:\s->\s*(?P<product>[^=]*?))?\s*=*\s*$")
-MINUTES = {"h": 60, "m": 1, "s": 1 / 60}  # by first letter: hours, min(ute)s, sec(ond)s
+MINUTES = {
+    unit: factor
+    for factor, units in ((60, "h hr hrs hour hours"), (1, "m min mins minute minutes"), (Fraction(1, 60), "s sec secs second seconds"))
+    for unit in units.split()
+}
 
 
 def parse_products(tail: str) -> list[tuple[str, str]] | None:
     """`yolks + whites{2}` -> [(yolks, ''), (whites, '2')]; None if it isn't a valid tail."""
     out = []
     for part in re.split(r"\s\+\s", tail.replace("\n", " ")):
-        m = re.fullmatch(r"\s*([^{}@#~&?\s][^{}]*?)\s*(?:\{([^{}]*)\})?\s*", part)
+        m = re.fullmatch(r"\s*([^{}@#~&?\s][^{}@#~]*?)\s*(?:\{([^{}]*)\})?\s*", part)
         if not m:
             return None
         out.append((m[1], m[2] or ""))
     return out
 
 
-def timer_minutes(amount: str) -> float | None:
+def timer_minutes(amount: str) -> Fraction | None:
     qty, _, unit = amount.partition("%")
     qty = re.split(r"\s*[-–—]\s*", qty.strip().lstrip("="))[-1]  # upper bound of a range
     try:
-        n = float(Fraction(qty))
+        n = Fraction(qty)
     except (ValueError, ZeroDivisionError):
         return None
-    factor = MINUTES.get(unit.strip()[:1].lower())
+    factor = MINUTES.get(unit.strip().lower())
     return n * factor if factor else None
 
 
@@ -70,20 +74,25 @@ def render(m: re.Match) -> str:
 def strip_comments(text: str) -> str:
     """Drop comments, but keep the timers in block comments, as `[-~{5%min}-]`."""
     def keep(m):
-        timers = " ".join(t[0] for t in TOKEN.finditer(m[1]) if t["sigil"] == "~")
-        return f"[-{timers}-]" if timers else ""
+        timers = " ".join(t[0] for t in TOKEN.finditer(m["body"]) if t["sigil"] == "~")
+        if timers:
+            return f"{m['pre'] or ''}[-{timers}-]{m['post'] or ''}"
+        if m["pre"] is not None and m["post"] is not None:
+            return ""  # a comment on its own line goes with its line, so it doesn't split a step
+        return (m["pre"] or "") + (m["post"] or "")
 
-    text = re.sub(r"\[-(.*?)-\]", keep, text, flags=re.S)
-    return re.sub(r"--.*", "", text)
+    text = re.sub(r"(?P<pre>^[ \t]*)?\[-(?P<body>.*?)-\](?P<post>[ \t]*\n)?", keep, text, flags=re.S | re.M)
+    text = re.sub(r"^[ \t]*--.*\n?", "", text, flags=re.M)
+    return re.sub(r"^(?![ \t]*>>)(.*?)--.*", r"\1", text, flags=re.M)  # `>>` metadata may hold URLs with --
 
 
-def timer(m: re.Match) -> tuple[float | None, bool]:
+def timer(m: re.Match) -> tuple[Fraction | None, bool]:
     """(minutes, hands-off) for a timer token: explicit timers are hands-off, comment estimates hands-on."""
     in_comment = m.string.rfind("[-", 0, m.start()) > m.string.rfind("-]", 0, m.start())
     return (timer_minutes(m["amount"]) if m["amount"] is not None else None), not in_comment
 
 
-def timing(timers: list[tuple[float | None, bool]], what: str) -> tuple[int | None, bool]:
+def timing(timers: list[tuple[Fraction | None, bool]], what: str) -> tuple[int | None, bool]:
     """(duration, hands_off) from a step's (minutes, piped) timers."""
     minutes = [m for m, _ in timers]
     duration = max(1, math.ceil(sum(minutes))) if timers and None not in minutes else None
@@ -137,6 +146,8 @@ def convert(text: str, default_name: str = "") -> dict:
             if not section_last:
                 raise ValueError(f"section product {section_product!r} has no steps")
             products[section_product.lower()] = section_last
+            if line and line[-1] is not None:
+                line.append(None)  # the line ends in a named product (rule 23)
 
     for kind, *block in read_blocks(text):
         if kind == "meta":
@@ -149,14 +160,16 @@ def convert(text: str, default_name: str = "") -> dict:
 
         body = block[0]
         named = None
-        if (t := TAIL.search(body)) and (named := parse_products(t["tail"])) is not None:
-            body = body[: t.start()]
+        if t := TAIL.search(body):
+            estimates = re.findall(r"\[-.*?-\]", t["tail"])  # keep estimates written after the tail
+            if (named := parse_products(re.sub(r"\[-.*?-\]", "", t["tail"]))) is not None:
+                body = " ".join([body[: t.start()], *estimates])
         sid = str(len(steps) + 1)
         parents = [prev] if prev else []
         if not prev:
             line = []
         line.append(sid)
-        timers: list[tuple[float | None, bool]] = []
+        timers: list[tuple[Fraction | None, bool]] = []
         uses: list[tuple[str, str]] = []
 
         for m in TOKEN.finditer(body):
@@ -191,7 +204,7 @@ def convert(text: str, default_name: str = "") -> dict:
         for key, amount in uses:  # rule 8: a product used whole passes its name on
             if not amount:
                 if named:
-                    del products[key]
+                    products.pop(key, None)  # may already be used up by an earlier use in this step
                 else:
                     products[key] = sid
 
